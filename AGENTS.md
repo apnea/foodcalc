@@ -1,32 +1,35 @@
 # foodcalc
 
-Personal nutrition CLI over USDA FoodData Central (FDC). Two plain scripts with
-PEP 723 inline metadata — both `python nutr.py` and `uv run nutr.py` work
-(plain python needs the deps importable; uv handles them from metadata).
-Python 3.11+, no packaging layer.
+Personal nutrition CLI over USDA FoodData Central (FDC) plus the UK CoFID 2021
+dataset. Two plain scripts with PEP 723 inline metadata — both `python nutr.py`
+and `uv run nutr.py` work (plain python needs the deps importable; uv handles
+them from metadata). Python 3.11+, no packaging layer.
 
 ## Files
 
 - `ingest.py` — downloads the FDC bundle, stream-extracts 3 CSVs, rebuilds
-  `foodcalc.db` (SQLite), and ingests SR28 FOOD_DES refuse percentages.
-  Idempotent: full rebuild every run.
+  `foodcalc.db` (SQLite), ingests SR28 FOOD_DES refuse percentages and the
+  CoFID 2021 UK dataset. Idempotent: full rebuild every run.
 - `nutr.py` — CLI: per-ingredient nutrient table + TOTAL row.
 - `aliases.toml` — committed; flat TOML string -> fdc_id map written by nutr.py
   on picker picks.
 - `refuse.toml` — committed; flat TOML string -> refuse % map (as-purchased
   scaling), seeded by hand + opt-in prompts at pick time, edited freely.
-- `foodcalc.db`, `FoodData_Central_csv_*.zip`, `SR28_FOOD_DES.txt` — generated,
-  gitignored.
+- `foodcalc.db`, `FoodData_Central_csv_*.zip`, `SR28_FOOD_DES.txt`,
+  `cofid2021.xlsx` — generated, gitignored.
 
 ## Commands
 
-- `uv run ingest.py [--reuse] [--bundle-date YYYY-MM-DD] [--no-refuse]` —
-  ~463 MB download + DB rebuild, takes minutes. Default re-downloads the
-  bundle; `--reuse` uses the cached zip when present. Pinned bundle date:
-  2026-10-29.
+- `uv run ingest.py [--reuse] [--bundle-date YYYY-MM-DD] [--no-refuse]
+  [--no-cofid]` — ~463 MB download + DB rebuild, takes minutes. Default
+  re-downloads the bundle; `--reuse` uses the cached zip when present. Pinned
+  bundle date: 2026-10-29.
 - `uv run nutr.py "chicken breast 300" "rice, white 200" "olive oil 15" [--all]`
 - `uv run nutr.py --file chili.txt` — one `name grams` line each, optional `g`
   suffix, `#` comments and blank lines ignored.
+- `--repick NAME` re-opens the picker for an aliased name (repeatable; bare
+  `--repick` re-picks every aliased name in the run) — use after spotting a
+  wrong alias in the footer's resolution lines.
 - `recipes/` holds recipe files; `recipes/flagship-meal.txt` is the smoke test.
 
 ## Data
@@ -40,6 +43,16 @@ Python 3.11+, no packaging layer.
   footer (stamped into the DB `meta` table by ingest.py).
 - Foundation-only gaps are expected (no raw onion, butter, salmon, shrimp,
   bell pepper, wheat bread, honey, broth) — SR Legacy covers them.
+- CoFID 2021 (second source): McCance & Widdowson's Composition of Foods
+  Integrated Dataset, https://www.gov.uk/government/publications/composition-of-foods-integrated-dataset-cofid,
+  Open Government Licence v3.0 (cite it in the footer when used). 2,886 foods,
+  cooking-oriented cut names, individual fatty-acid sheets, and "weighed with
+  bone/skin/shells" rows that are already per as-purchased gram (never apply
+  refuse to them). Carbohydrate is monosaccharide-equivalent (~5% above
+  by-weight); energy uses 3.75 kcal/g for available carbs. Stored as
+  data_type 'cofid' with synthetic ids 90_000_000+ and the CoFID code in
+  foods.src_code. Rows without an FA-chain value simply leave that column
+  null (totals sat/mono/poly still come from the Proximates sheet).
 
 ## Nutrient ids
 
@@ -75,9 +88,15 @@ Ingest re-checks every id below (`REQUIRED_NUTRIENTS` in ingest.py).
   descriptions never say "whole" — alias it once and reuse.
 - As-purchased scaling: refuse.toml holds refuse % per typed name (the
   inedible share of purchased weight: bone, peel, ...). At pick time the SR28
-  FOOD_DES value is offered once (DB `refuse` table, 1,871 rows) and stored
-  only after Y — never auto-applied. Nutrients scale from edible grams; the
+  FOOD_DES value is offered once (DB `refuse` table) and stored only after
+  Y — never auto-applied. Applies to SR Legacy rows only (CoFID
+  "weighed with bone" rows need none). Nutrients scale from edible grams; the
   `g` column shows edible; the footer lists conversions; `0` disables a name.
+- Footer shows one resolution line per ingredient (`name: [id] description`)
+  so wrong alias picks are visible on every run; fix with `--repick`.
+- FDC brand/restaurant/commodity descriptions (KFC, BURGER KING, OSCAR MAYER,
+  SCHOOL LUNCH, USDA COMMODITY, BABYFOOD, ...) are down-ranked by 12 points —
+  still reachable by fdc id.
 - Known SR28 refuse defects (recorded in refuse.toml): raw thigh has no
   value → 33 (from its roasted record); drumstick raw says 66 (doubled
   33+33) → corrected to 33.
@@ -88,7 +107,7 @@ Ingest re-checks every id below (`REQUIRED_NUTRIENTS` in ingest.py).
 
 ## Conventions
 
-- stdlib first; rapidfuzz is the ONLY third-party dependency, pinned in the
-  PEP 723 block of nutr.py.
+- stdlib first. Third-party deps, pinned per script in the PEP 723 blocks:
+  rapidfuzz (nutr.py — its ONLY dep), openpyxl (ingest.py, for CoFID xlsx).
 - Checks: `python3 -m py_compile ingest.py nutr.py` before committing.
 - Git: commit in logical phases with descriptive messages; never push.
