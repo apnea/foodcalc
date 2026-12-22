@@ -1,6 +1,7 @@
 foodcalc.db
 foodcalc.db.tmp
 foodcalc.db.tmp-journal
+SR28_FOOD_DES.txt
 __pycache__/
 FoodData_Central_csv_*.zip
 FoodData_Central_csv_*.zip.part

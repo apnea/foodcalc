@@ -7,7 +7,9 @@
 
 Downloads the single full bundle zip (~463 MB) unless present, stream-extracts
 food.csv, food_nutrient.csv and nutrient.csv from it, keeps SR Legacy +
-Foundation Foods only, and rebuilds the SQLite database from scratch.
+Foundation Foods only, and rebuilds the SQLite database from scratch. Also
+ingests SR28 FOOD_DES refuse percentages (frozen data) as suggestion values
+for as-purchased scaling; see nutr.py / refuse.toml.
 
 Idempotent: re-running re-downloads the fresh bundle (--reuse skips the
 download when the zip is already on disk), rebuilds the DB, and stamps
@@ -15,7 +17,7 @@ bundle date + download date into the meta table (the CLI footer cites them;
 CC0 asks for citation). See AGENTS.md.
 
 Usage:
-  python ingest.py [--bundle-date YYYY-MM-DD] [--reuse]
+  python ingest.py [--bundle-date YYYY-MM-DD] [--reuse] [--no-refuse]
 """
 
 from __future__ import annotations
@@ -38,6 +40,12 @@ DB_PATH = SCRIPT_DIR / "foodcalc.db"
 BASE_URL = "https://fdc.nal.usda.gov/fdc-datasets"
 DEFAULT_BUNDLE_DATE = "2026-10-29"
 DATA_TYPES = {"sr_legacy_food", "foundation_food"}
+# SR28 FOOD_DES carries the refuse (% of as-purchased weight that is bone,
+# peel, ...) that FDC's CSV export dropped. SR28 is the final SR release and
+# SR Legacy is its content, so this file is frozen; it only feeds suggestions
+# at pick time (nutr.py never applies it automatically).
+REFUSE_URL = "https://www.ars.usda.gov/ARSUserFiles/80400525/Data/SR/SR28/asc/FOOD_DES.txt"
+FOOD_DES_PATH = SCRIPT_DIR / "SR28_FOOD_DES.txt"
 
 # Nutrient ids foodcalc relies on (AGENTS.md has the full table). Expected
 # values are (lowercase substring required in the nutrient name, lowercase
@@ -105,6 +113,11 @@ CREATE INDEX food_nutrient_nutrient_id ON food_nutrient (nutrient_id);
 CREATE TABLE meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
+);
+CREATE TABLE refuse (
+    fdc_id   INTEGER PRIMARY KEY,
+    pct      INTEGER NOT NULL,
+    ref_desc TEXT
 );
 """
 
@@ -190,7 +203,27 @@ def verify_nutrient_names(by_id: dict[int, tuple[str, str]]) -> dict[str, int]:
     return found
 
 
-def build(tmp_db: Path, zip_path: Path, bundle_date: str, download_date: str) -> int:
+def norm_desc(s: str) -> str:
+    return " ".join(s.lower().split())
+
+
+def parse_food_des(text: str) -> dict[str, tuple[int, str | None]]:
+    """SR28 FOOD_DES: ~NDB~^~FdGrp~^~Long_Desc~^~Shrt~^~Com~^~Manuf~^~Survey~^~Ref_desc~^~Refuse~^..."""
+    out: dict[str, tuple[int, str | None]] = {}
+    for line in text.splitlines():
+        fields = [x.strip("~\r") for x in line.split("^")]
+        if len(fields) < 9:
+            continue
+        try:
+            pct = int(fields[8])
+        except ValueError:
+            continue
+        if pct > 0:
+            out[norm_desc(fields[2])] = (pct, fields[7] or None)
+    return out
+
+
+def build(tmp_db: Path, zip_path: Path, bundle_date: str, download_date: str, food_des_text: str | None) -> int:
     started = time.monotonic()
     conn: sqlite3.Connection | None = None
     try:
@@ -263,6 +296,23 @@ def build(tmp_db: Path, zip_path: Path, bundle_date: str, download_date: str) ->
                 inserted += len(rows)
             log(f"food_nutrient.csv: {scanned:,} rows scanned, {inserted:,} kept ({time.monotonic() - started:.0f}s)")
 
+            # SR28 refuse — suggestion data only; nutr.py applies it opt-in per name.
+            if food_des_text is None:
+                log("SR28 refuse: skipped (--no-refuse)")
+            else:
+                sr = parse_food_des(food_des_text)
+                refuse_rows = []
+                for fid, _dtype, desc in foods:
+                    hit = sr.get(norm_desc(desc))
+                    if hit:
+                        refuse_rows.append((fid, hit[0], hit[1]))
+                conn.executemany("INSERT OR REPLACE INTO refuse VALUES (?,?,?)", refuse_rows)
+                log(f"SR28 FOOD_DES: {len(sr):,} items with refuse > 0, {len(refuse_rows):,} matched to foods")
+                if len(refuse_rows) < 500:
+                    raise RuntimeError(
+                        f"SR28 refuse match coverage implausibly low ({len(refuse_rows):,}) — check {REFUSE_URL}"
+                    )
+
             conn.executemany(
                 "INSERT INTO meta VALUES (?,?)",
                 [("bundle_date", bundle_date), ("download_date", download_date)],
@@ -283,6 +333,8 @@ def main() -> None:
                     help="bundle release date YYYY-MM-DD (default %(default)s)")
     ap.add_argument("--reuse", action="store_true",
                     help="use the cached zip if present instead of re-downloading")
+    ap.add_argument("--no-refuse", action="store_true",
+                    help="skip the SR28 refuse table (no as-purchased scaling suggestions)")
     args = ap.parse_args()
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", args.bundle_date):
         sys.exit("--bundle-date must be YYYY-MM-DD")
@@ -294,6 +346,16 @@ def main() -> None:
     else:
         download(url, zip_path)
 
+    food_des_text = None
+    if args.no_refuse:
+        log("skipping SR28 refuse ingest (--no-refuse)")
+    else:
+        if FOOD_DES_PATH.exists():
+            log(f"reusing cached {FOOD_DES_PATH.name}")
+        else:
+            download(REFUSE_URL, FOOD_DES_PATH)
+        food_des_text = FOOD_DES_PATH.read_text(encoding="iso-8859-1")
+
     bundle_date = re.search(r"(\d{4}-\d{2}-\d{2})", zip_path.name).group(1)
     download_date = datetime.fromtimestamp(zip_path.stat().st_mtime, timezone.utc).date().isoformat()
 
@@ -301,7 +363,7 @@ def main() -> None:
     tmp_db.unlink(missing_ok=True)
     started = time.monotonic()
     try:
-        build(tmp_db, zip_path, bundle_date, download_date)
+        build(tmp_db, zip_path, bundle_date, download_date, food_des_text)
     except BaseException:
         tmp_db.unlink(missing_ok=True)
         raise
