@@ -1,0 +1,403 @@
+#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#     "rapidfuzz==4.0.1",
+# ]
+# ///
+"""nutr — personal nutrition calculator over USDA FoodData Central.
+
+Prints a per-ingredient nutrient table plus a TOTAL row, scaled from
+per-100 g data by weight.
+
+Usage:
+  nutr.py "chicken breast 300" "rice, white 200" "olive oil 15"
+  nutr.py --file chili.txt
+  nutr.py --all "butter 10"
+
+Ingredient specs are "name grams" (grams may be a float; recipe files allow a
+trailing 'g' suffix) or a raw FDC id: "44213 300" / "fdc:44213 300".
+Unknown names open a ranked fuzzy picker; picks persist in aliases.toml next
+to this script. Data comes from foodcalc.db built by ingest.py (AGENTS.md).
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import sqlite3
+import sys
+import tomllib
+from pathlib import Path
+from typing import NamedTuple
+
+from rapidfuzz import fuzz
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+DB_PATH = SCRIPT_DIR / "foodcalc.db"
+ALIASES_PATH = SCRIPT_DIR / "aliases.toml"
+
+# FDC nutrient ids — AGENTS.md has the full table; ingest.py re-verifies names.
+# First-present-wins fallbacks follow the bundle: SR Legacy reports energy as
+# 1008 and sugars as 2000; Foundation Foods (2026-10-29) use the Atwater
+# energy ids 2047/2048 and sugars id 1063 instead.
+KCAL_IDS = (1008, 2047, 2048)  # kcal (Atwater general, then specific factors)
+PROTEIN = 1003
+FAT = 1004
+SAT = 1258
+OLEIC = 1268  # 18:1 undifferentiated (omega-9)
+CARBS = 1005  # by difference (1050 by-summation ignored per spec)
+STARCH = 1009
+SUGARS_IDS = (2000, 1063)  # SR "Total Sugars" / Foundation "Sugars, Total"
+FIBER = 1079
+SODIUM = 1093  # mg
+OMEGA3_IDS = (1270, 1404, 1278, 1272, 1280)  # 18:3 undiff, ALA, EPA, DHA, DPA
+OMEGA6_IDS = (1269, 1316)  # 18:2 undiff, 18:2 n-6 c,c
+AA_PRIMARY = 1408  # 20:4 n-6 (arachidonic)
+AA_FALLBACK = 1271  # 20:4 undifferentiated — used only when 1408 is absent
+MUFA_NAME = "fatty acids, total monounsaturated"
+PUFA_NAME = "fatty acids, total polyunsaturated"
+
+COLUMNS = (
+    "kcal", "protein", "fat", "sat", "mono", "poly",
+    "omega-3", "omega-6", "oleic", "carbs", "starch", "sugars", "fiber", "sodium",
+)
+
+
+def die(msg: str) -> None:
+    sys.exit(f"nutr: {msg}")
+
+
+class Food(NamedTuple):
+    fdc_id: int
+    description: str
+    data_type: str
+
+
+def type_tag(data_type: str) -> str:
+    return "foundation" if data_type == "foundation_food" else "sr legacy"
+
+
+def open_db() -> sqlite3.Connection:
+    if not DB_PATH.exists():
+        die(f"{DB_PATH.name} not found — run ingest.py first")
+    return sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+
+
+def load_foods(conn: sqlite3.Connection) -> list[Food]:
+    return [
+        Food(*row)
+        for row in conn.execute(
+            "SELECT fdc_id, description, data_type FROM foods ORDER BY description COLLATE NOCASE"
+        )
+    ]
+
+
+def nutrients_for(conn: sqlite3.Connection, fdc_id: int) -> dict[int, float]:
+    return {
+        nutrient_id: amount
+        for nutrient_id, amount in conn.execute(
+            "SELECT nutrient_id, amount FROM food_nutrient WHERE fdc_id = ?", (fdc_id,)
+        )
+    }
+
+
+def nutrient_meta(conn: sqlite3.Connection) -> dict[int, tuple[str, str, int | None]]:
+    return {
+        nid: (name, unit, rank)
+        for nid, name, unit, rank in conn.execute("SELECT id, name, unit_name, rank FROM nutrient")
+    }
+
+
+def nutrient_id_by_name(conn: sqlite3.Connection, name: str, label: str) -> int:
+    hits = [row[0] for row in conn.execute("SELECT id FROM nutrient WHERE lower(name) = ?", (name,))]
+    if len(hits) != 1:
+        die(f"expected exactly one nutrient named {name!r} ({label}), found {hits or 'none'} — re-run ingest.py")
+    return hits[0]
+
+
+def db_meta(conn: sqlite3.Connection) -> dict[str, str]:
+    return {key: value for key, value in conn.execute("SELECT key, value FROM meta")}
+
+
+def load_aliases() -> dict[str, int]:
+    if not ALIASES_PATH.exists():
+        return {}
+    try:
+        data = tomllib.loads(ALIASES_PATH.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as exc:
+        die(f"{ALIASES_PATH.name} is invalid TOML: {exc}")
+    aliases: dict[str, int] = {}
+    for key, value in data.items():
+        if not isinstance(value, int):
+            die(f"{ALIASES_PATH.name}: {key!r} must map to an int fdc_id")
+        aliases[key] = value
+    return aliases
+
+
+def save_alias(name: str, fdc_id: int, aliases: dict[str, int]) -> None:
+    if aliases.get(name) == fdc_id:
+        return
+    aliases[name] = fdc_id
+    lines = ["# foodcalc aliases: typed name -> fdc_id (managed by nutr.py)", ""]
+    for key, value in aliases.items():
+        escaped = key.replace("\\", "\\\\").replace('"', '\\"')
+        lines.append(f'"{escaped}" = {value}')  # flat TOML string->int map
+    ALIASES_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+def _tokens(text: str) -> list[str]:
+    return TOKEN_RE.findall(text.lower())
+
+
+def _match_score(query_tokens: list[str], desc_tokens: list[str]) -> float:
+    # Mean best-match rapidfuzz ratio per query token, minus a brevity
+    # penalty: descriptions that merely *contain* the query words must rank
+    # below ones that are mostly the query ("olive oil" -> "Oil, olive,
+    # extra virgin", not "Anchovies, canned in olive oil, ...").
+    best = sum(max(fuzz.ratio(qt, dt) for dt in desc_tokens) for qt in query_tokens)
+    return best / len(query_tokens) - 3.0 * (len(desc_tokens) - len(query_tokens))
+
+
+def pick_food(name: str, foods: list[Food]) -> Food:
+    query_tokens = _tokens(name)
+    if not query_tokens:
+        die(f"no searchable tokens in {name!r}")
+    scored = []
+    for food in foods:
+        desc_tokens = _tokens(food.description)
+        if not desc_tokens:
+            continue
+        score = _match_score(query_tokens, desc_tokens)
+        if score > 0:
+            scored.append((score, food))
+    scored.sort(
+        key=lambda item: (
+            -item[0],
+            item[1].data_type != "foundation_food",  # ties: foundation first
+            len(item[1].description),
+            item[1].description.lower(),
+        )
+    )
+    ranked = scored[:10]
+    if not ranked:
+        die(f"no matches for {name!r}")
+    print(f'\nNo alias for "{name}" — top matches:')
+    for i, (score, food) in enumerate(ranked, 1):
+        print(f"  {i:2}. [{food.fdc_id}] {food.description}  ({type_tag(food.data_type)}, {score:.1f})")
+    while True:
+        try:
+            choice = input(f"Pick 1-{len(ranked)}, q to quit: ").strip().lower()
+        except EOFError:
+            die(f"no selection for {name!r}")
+        if choice == "q":
+            die(f"no selection for {name!r}")
+        if choice.isdigit() and 1 <= int(choice) <= len(ranked):
+            return ranked[int(choice) - 1][1]
+        print("  invalid choice")
+
+
+def parse_ingredient(text: str, source: str) -> tuple[str, float]:
+    head, _, grams_part = text.strip().rpartition(" ")
+    if not head or not grams_part:
+        die(f"{source}: expected 'name grams', got {text.strip()!r}")
+    grams_text = grams_part[:-1] if grams_part[-1] in "gG" else grams_part
+    try:
+        grams = float(grams_text)
+    except ValueError:
+        die(f"{source}: expected 'name grams', got {text.strip()!r}")
+    if grams <= 0:
+        die(f"{source}: grams must be > 0")
+    return head.strip(), grams
+
+
+def parse_spec(spec: str) -> int | None:
+    if spec.startswith("fdc:"):
+        return int(spec[4:]) if spec[4:].isdigit() else None
+    return int(spec) if spec.isdigit() else None
+
+
+def scaled_row(vals: dict[int, float], grams: float, mono_id: int, poly_id: int) -> dict[str, float | None]:
+    def get(ids: int | tuple[int, ...]) -> float | None:
+        for nid in (ids,) if isinstance(ids, int) else ids:
+            if nid in vals:
+                return vals[nid] * grams / 100
+        return None
+
+    def summed(ids: tuple[int, ...]) -> float | None:
+        present = [vals[i] for i in ids if i in vals]
+        return None if not present else sum(present) * grams / 100
+
+    # omega-6: AA as 1408, falling back to 1271 only when 1408 is absent
+    aa = vals[AA_PRIMARY] if AA_PRIMARY in vals else vals.get(AA_FALLBACK)
+    omega6 = [vals[i] for i in OMEGA6_IDS if i in vals]
+    if aa is not None:
+        omega6.append(aa)
+
+    return {
+        "kcal": get(KCAL_IDS),
+        "protein": get(PROTEIN),
+        "fat": get(FAT),
+        "sat": get(SAT),
+        "mono": get(mono_id),
+        "poly": get(poly_id),
+        "omega-3": summed(OMEGA3_IDS),
+        "omega-6": None if not omega6 else sum(omega6) * grams / 100,
+        "oleic": get(OLEIC),
+        "carbs": get(CARBS),
+        "starch": get(STARCH),
+        "sugars": get(SUGARS_IDS),
+        "fiber": get(FIBER),
+        "sodium": get(SODIUM),
+    }
+
+
+def fmt(v: float | None) -> str:
+    if v is None:
+        return "-"
+    a = abs(v)
+    if a >= 100:
+        return f"{v:.0f}"
+    if a >= 10:
+        return f"{v:.1f}"
+    return f"{v:.2f}"
+
+
+def render_table(rows: list[tuple[str, float, dict[str, float | None]]]) -> None:
+    heads = ("food", "g", *COLUMNS)
+    cells = []
+    for label, grams, vals in rows:
+        name = label if len(label) <= 40 else label[:37] + "..."
+        cells.append([name, f"{grams:g}", *(fmt(vals[c]) for c in COLUMNS)])
+    total_grams = sum(grams for _, grams, _ in rows)
+    totals = {
+        col: (lambda present: sum(present) if present else None)(
+            [vals[col] for _, _, vals in rows if vals[col] is not None]
+        )
+        for col in COLUMNS
+    }
+    cells.append(["TOTAL", f"{total_grams:g}", *(fmt(totals[c]) for c in COLUMNS)])
+
+    widths = [max(len(heads[i]), *(len(cell[i]) for cell in cells)) for i in range(len(heads))]
+    print("  ".join(h.ljust(w) if i == 0 else h.rjust(w) for i, (h, w) in enumerate(zip(heads, widths))))
+    print("  ".join("-" * w for w in widths))
+    for cell in cells:
+        print("  ".join(c.ljust(widths[0]) if i == 0 else c.rjust(w) for i, (c, w) in enumerate(zip(cell, widths))))
+
+
+def render_all(conn: sqlite3.Connection, resolved: list[tuple[Food, float]]) -> None:
+    meta = nutrient_meta(conn)
+    for food, grams in resolved:
+        vals = nutrients_for(conn, food.fdc_id)
+        print(f"\n== {food.description}  ({type_tag(food.data_type)}, fdc:{food.fdc_id}, {grams:g} g) ==")
+        if not vals:
+            print("  (no nutrient rows)")
+            continue
+        print(f"  {'nutrient':<52}{'unit':<8}{'per 100 g':>10}{'total':>10}")
+        items = []
+        for nid, amount in vals.items():
+            name, unit, rank = meta.get(nid, (str(nid), "?", None))
+            items.append((name, unit, rank, amount, amount * grams / 100))
+        items.sort(key=lambda item: (item[2] is None, item[2] or 0, item[0].lower()))
+        for name, unit, _rank, per100, total in items:
+            label = name if len(name) <= 52 else name[:49] + "..."
+            print(f"  {label:<52}{unit:<8}{fmt(per100):>10}{fmt(total):>10}")
+
+
+def print_footer(meta: dict[str, str]) -> None:
+    print()
+    print("kcal = energy; sodium in mg; all other nutrients in g.")
+    if meta:
+        print(
+            f"Source: USDA FoodData Central (SR Legacy + Foundation Foods), "
+            f"bundle {meta.get('bundle_date', '?')} (downloaded {meta.get('download_date', '?')}). "
+            "Data: public domain (CC0)."
+        )
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(
+        prog="nutr",
+        description="Per-ingredient nutrition table from USDA FoodData Central (SR Legacy + Foundation Foods).",
+        epilog=(
+            'examples:\n'
+            '  nutr.py "chicken breast 300" "rice, white 200" "olive oil 15"\n'
+            "  nutr.py --file chili.txt\n"
+            '  nutr.py --all "butter 10"'
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    ap.add_argument("ingredients", nargs="*", metavar='"name grams"',
+                    help='e.g. "chicken breast 300"; raw ids "44213 300" / "fdc:44213 300"')
+    ap.add_argument("-f", "--file", metavar="PATH",
+                    help="recipe file: one 'name grams' per line (optional g suffix); # comments and blank lines ignored")
+    ap.add_argument("-a", "--all", action="store_true",
+                    help="dump every nutrient each selected food has")
+    args = ap.parse_args()
+
+    specs: list[tuple[str, str]] = []
+    if args.file:
+        try:
+            text = Path(args.file).read_text(encoding="utf-8-sig")
+        except OSError as exc:
+            die(f"cannot read {args.file}: {exc}")
+        for lineno, line in enumerate(text.splitlines(), 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            specs.append((line, f"{args.file}:{lineno}"))
+    for raw in args.ingredients:
+        specs.append((raw, "arg"))
+    if not specs:
+        ap.error('give ingredients like "chicken breast 300" or --file recipe.txt')
+
+    conn = open_db()
+    foods = load_foods(conn)
+    foods_by_id = {food.fdc_id: food for food in foods}
+    aliases = load_aliases()
+    mono_id = nutrient_id_by_name(conn, MUFA_NAME, "mono")
+    poly_id = nutrient_id_by_name(conn, PUFA_NAME, "poly")
+
+    resolved: list[tuple[Food, float, str]] = []
+    for text, source in specs:
+        name, grams = parse_ingredient(text, source)
+        fdc_id = parse_spec(name)
+        food = None
+        if fdc_id is not None:
+            food = foods_by_id.get(fdc_id)
+            if food is None:
+                die(f"{source}: no food with fdc_id {fdc_id}")
+        else:
+            alias_id = aliases.get(name)
+            if alias_id is not None:
+                food = foods_by_id.get(alias_id)
+                if food is None:
+                    print(f"note: alias {name!r} points to fdc {alias_id}, not in the DB; picking again",
+                          file=sys.stderr)
+            if food is None:
+                food = pick_food(name, foods)
+                save_alias(name, food.fdc_id, aliases)
+        label = food.description if fdc_id is not None else name
+        resolved.append((food, grams, label))
+
+    if args.all:
+        render_all(conn, [(food, grams) for food, grams, _ in resolved])
+        print_footer(db_meta(conn))
+        return
+
+    rows = []
+    for food, grams, label in resolved:
+        vals = nutrients_for(conn, food.fdc_id)
+        rows.append((label, grams, scaled_row(vals, grams, mono_id, poly_id)))
+    render_table(rows)
+    print_footer(db_meta(conn))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)

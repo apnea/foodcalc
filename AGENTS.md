@@ -43,19 +43,27 @@ Ingest re-checks every id below (`REQUIRED_NUTRIENTS` in ingest.py).
 - kcal 1008 · protein 1003 · fat 1004 · sat 1258 · oleic 1268 (18:1)
 - carbs 1005 by difference (1050 by-summation exists for 47 foods only — ignore)
 - starch 1009 · sugars 2000 · fiber 1079 · sodium 1093 (mg)
+- kcal fallback: Foundation Foods (2026-10-29) use Atwater ids 2047 (general)
+  and 2048 (specific) instead of 1008 — kcal = first present of (1008, 2047, 2048)
+- sugars fallback: Foundation Foods use 1063 `Sugars, Total` — first present
+  of (2000, 1063)
 - omega-6 = 1269 (18:2 undiff) + 1316 (18:2 n-6 c,c) + 1408 (AA 20:4 n-6);
   1271 (20:4 undiff) as fallback only when 1408 is absent
 - omega-3 = 1270 (18:3 undiff) + 1404 (ALA) + 1278 (EPA) + 1272 (DHA) + 1280 (DPA)
 - mono/poly: discovered by exact name `Fatty acids, total monounsaturated` /
   `Fatty acids, total polyunsaturated` (ids 1292/1293 in bundle 2026-10-29)
+- Bundle 2026-10-29 names: 2000 `Total Sugars`, 1268 `MUFA 18:1`,
+  1269 `PUFA 18:2`, 1270 `PUFA 18:3`, 1271 `PUFA 20:4` (older bundles used
+  `Sugars, total` / `18:x undifferentiated` style names)
 
 ## Behavior
 
 - Values scale from per-100 g data by weight. Nulls print `-`, excluded from
   totals. Energy shown as kcal only; sodium in mg; everything else in g.
-- Lookup: rapidfuzz ranked numbered picker over food descriptions; on score
-  ties Foundation Foods rank above SR Legacy (newer data). Raw/cooked forms
-  are separate foods — show both, user picks, no cooking-loss modeling.
+- Lookup: rapidfuzz ranked numbered picker over food descriptions; picker
+  score = mean per-token rapidfuzz ratio minus a brevity penalty (3/token).
+  On score ties Foundation Foods rank above SR Legacy (newer data). Raw/cooked
+  forms are separate foods — show both, user picks, no cooking-loss modeling.
 - Raw FDC ids accepted in args and recipe files: `44213 300` or `fdc:44213 300`.
 - Unknown recipe names prompt interactively, one at a time; EOF/q aborts.
 - aliases.toml is written with f-strings (do NOT add tomli_w); reading uses
