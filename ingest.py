@@ -48,11 +48,19 @@ DATA_TYPES = {"sr_legacy_food", "foundation_food"}
 # isomer siblings (1316/1404/1408, 1412).
 REQUIRED_NUTRIENTS: dict[int, tuple[str, str | None, str]] = {
     1008: ("energy", None, "KCAL"),
+    # Foundation Foods (2026-10-29 bundle) report energy only as Atwater
+    # factors: 2047 general / 2048 specific. SR Legacy has 1008 only.
+    # nutr.py uses kcal = first present of (1008, 2047, 2048).
+    2047: ("energy (atwater general factors)", None, "KCAL"),
+    2048: ("energy (atwater specific factors)", None, "KCAL"),
     1003: ("protein", None, "G"),
     1004: ("total lipid (fat)", None, "G"),
     1005: ("carbohydrate, by difference", None, "G"),
     1009: ("starch", None, "G"),
     2000: ("total sugars", None, "G"),
+    # Foundation Foods report sugars as 1063 "Sugars, Total"; SR uses 2000.
+    # nutr.py uses sugars = first present of (2000, 1063).
+    1063: ("sugars, total", None, "G"),
     1079: ("fiber, total dietary", None, "G"),
     1093: ("sodium, na", None, "MG"),
     1258: ("fatty acids, total saturated", None, "G"),
