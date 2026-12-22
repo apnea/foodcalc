@@ -1,0 +1,6 @@
+# chicken stock — FDC models edible portions only; bones have no data.
+# The stock's nutrients are modeled by the home-prepared stock entry.
+# Meat picked off the carcass is logged separately when eaten
+# (e.g. "chicken thigh, bone-in" — bone scaling lives in refuse.toml).
+chicken stock 500
+salt 2
