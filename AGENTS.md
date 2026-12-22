@@ -9,6 +9,9 @@ Two plain scripts, PEP 723 inline metadata, Python 3.11+, no packaging layer.
 - `ingest.py` — downloads pinned sources, rebuilds `foodcalc.db` from scratch
   every run (idempotent, full rebuild), stamps `meta`.
 - `nutr.py` — the CLI.
+- `check.py` — repo guardrail: compile, nutr.py invariants, docs-referenced
+  recipe paths. Run via `uv run check.py`; wired as the pre-commit hook.
+- `hooks/pre-commit` — committed hook; wire with `git config core.hooksPath hooks`.
 - `aliases.toml`, `refuse.toml` — committed user-state, written by nutr.py.
 - `recipes/` — user recipe files.
 - `foodcalc.db`, `FoodData_Central_csv_*.zip`, `SR28_FOOD_DES.txt`,
@@ -78,6 +81,12 @@ patterns). Current contract (bundle 2026-10-29):
 ## Conventions
 
 - stdlib first. Pinned PEP 723 deps: rapidfuzz (nutr.py — its only dep),
-  openpyxl (ingest.py, for CoFID xlsx).
-- Checks: `python3 -m py_compile ingest.py nutr.py` before committing.
+  openpyxl (ingest.py, for CoFID xlsx), rapidfuzz (check.py).
+- Checks: `uv run check.py` before committing — compile, nutr.py invariants
+  (fallbacks, omega sums, carbs clamp, SR-only refuse gate, TOML round-trips,
+  picker tie-break/brand penalty), docs-referenced recipe paths, py_compile.
+  The pre-commit hook (`hooks/pre-commit`, wired via
+  `git config core.hooksPath hooks`) runs the same thing automatically.
+- Command examples in README/docstrings must have been executed against real
+  data before committing.
 - Git: commit in logical phases with descriptive messages; never push.

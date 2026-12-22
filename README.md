@@ -143,6 +143,8 @@ Database tables:
 ```
 ingest.py      download + rebuild foodcalc.db
 nutr.py        the CLI
+check.py       repo checks (also runs as the pre-commit hook)
+hooks/         committed git hooks (git config core.hooksPath hooks)
 aliases.toml   typed name -> food id (committed)
 refuse.toml    typed name -> refuse % (committed)
 recipes/       your recipe files

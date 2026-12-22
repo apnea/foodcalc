@@ -519,17 +519,10 @@ def main() -> None:
     for name in sorted(repick_names - used_names):
         print(f"note: --repick {name!r} is not among this run's ingredients", file=sys.stderr)
 
-    def refuse_pct(food: Food, label: str, from_name: bool) -> float:
-        # SR Legacy rows only: CoFID "weighed with bone/skin" rows are already
-        # per as-purchased gram, and Foundation rows have no refuse data.
-        if not from_name or food.data_type != "sr_legacy_food":
-            return 0.0
-        return refuse.get(label, 0.0)
-
     if args.all:
         sections = []
         for food, grams, label, from_name in resolved:
-            pct = refuse_pct(food, label, from_name)
+            pct = refuse_pct(food, label, from_name, refuse)
             sections.append((food, grams * (1 - pct / 100), grams, pct))
         render_all(conn, sections)
         print_footer(db_meta(conn), [], [], has_cofid(resolved))
@@ -538,7 +531,7 @@ def main() -> None:
     rows = []
     conversions = []
     for food, grams, label, from_name in resolved:
-        pct = refuse_pct(food, label, from_name)
+        pct = refuse_pct(food, label, from_name, refuse)
         edible = grams * (1 - pct / 100)
         vals = nutrients_for(conn, food.fdc_id)
         rows.append((label, edible, scaled_row(vals, edible, mono_id, poly_id)))
@@ -547,6 +540,14 @@ def main() -> None:
             conversions.append((label, grams, pct, ref[1] if ref else None, edible))
     render_table(rows)
     print_footer(db_meta(conn), conversions, resolutions(resolved), has_cofid(resolved))
+
+
+def refuse_pct(food: Food, label: str, from_name: bool, refuse: dict[str, float]) -> float:
+    # SR Legacy rows only: CoFID "weighed with bone/skin" rows are already
+    # per as-purchased gram, and Foundation rows have no refuse data.
+    if not from_name or food.data_type != "sr_legacy_food":
+        return 0.0
+    return refuse.get(label, 0.0)
 
 
 def resolutions(resolved: list[tuple[Food, float, str, bool]]) -> list[tuple[str, Food]]:

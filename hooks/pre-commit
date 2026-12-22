@@ -1,0 +1,4 @@
+#!/bin/sh
+# foodcalc pre-commit guardrail: run the repo checks (compile, invariants,
+# docs-referenced recipe paths). Wire once: git config core.hooksPath hooks
+exec uv run --quiet check.py
