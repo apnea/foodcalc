@@ -1,0 +1,10 @@
+# refuse: % of as-purchased weight that is inedible (bone, peel, ...).
+# Keyed by typed ingredient name; "0" disables scaling for that name.
+# Values are offered once at pick time from SR28 FOOD_DES (via ingest.py);
+# edit freely. Known SR28 quirks: raw chicken thigh has no refuse value
+# (33% used here, taken from its roasted record); drumstick raw says 66%
+# (a doubled 33%+33% defect) — use 33.
+
+"chicken thigh, bone-in" = 33
+"chicken drumstick" = 33
+"whole chicken" = 32

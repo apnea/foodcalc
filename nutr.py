@@ -8,7 +8,8 @@
 """nutr — personal nutrition calculator over USDA FoodData Central.
 
 Prints a per-ingredient nutrient table plus a TOTAL row, scaled from
-per-100 g data by weight.
+per-100 g data by weight. As-purchased weights (bone-in, unpeeled) scale to
+edible via refuse.toml percentages, offered from SR28 data at pick time.
 
 Usage:
   nutr.py "chicken breast 300" "rice, white 200" "olive oil 15"
@@ -36,6 +37,7 @@ from rapidfuzz import fuzz
 SCRIPT_DIR = Path(__file__).resolve().parent
 DB_PATH = SCRIPT_DIR / "foodcalc.db"
 ALIASES_PATH = SCRIPT_DIR / "aliases.toml"
+REFUSE_PATH = SCRIPT_DIR / "refuse.toml"
 
 # FDC nutrient ids — AGENTS.md has the full table; ingest.py re-verifies names.
 # First-present-wins fallbacks follow the bundle: SR Legacy reports energy as
@@ -146,6 +148,56 @@ def save_alias(name: str, fdc_id: int, aliases: dict[str, int]) -> None:
     ALIASES_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def load_refuse() -> dict[str, float]:
+    if not REFUSE_PATH.exists():
+        return {}
+    try:
+        data = tomllib.loads(REFUSE_PATH.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as exc:
+        die(f"{REFUSE_PATH.name} is invalid TOML: {exc}")
+    refuse: dict[str, float] = {}
+    for key, value in data.items():
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or not 0 <= value <= 100:
+            die(f"{REFUSE_PATH.name}: {key!r} must be a refuse percentage 0-100")
+        refuse[key] = float(value)
+    return refuse
+
+
+def save_refuse(name: str, pct: float, refuse: dict[str, float]) -> None:
+    if refuse.get(name) == pct:
+        return
+    refuse[name] = pct
+    lines = [
+        "# refuse: % of as-purchased weight that is inedible (bone, peel, ...).",
+        "# Keyed by typed ingredient name; \"0\" disables scaling for that name.",
+        "# Values are offered once at pick time from SR28 FOOD_DES (via ingest.py);",
+        "# edit freely. Known SR28 quirks: raw chicken thigh has no refuse value",
+        "# (33% used here, taken from its roasted record); drumstick raw says 66%",
+        "# (a doubled 33%+33% defect) — use 33.",
+        "",
+    ]
+    for key, value in refuse.items():
+        escaped = key.replace("\\", "\\\\").replace('"', '\\"')
+        lines.append(f'"{escaped}" = {value:g}')
+    REFUSE_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+_warned_no_refuse_table = False
+
+
+def db_refuse(conn: sqlite3.Connection, fdc_id: int) -> tuple[int, str | None] | None:
+    """SR28 refuse suggestion stored by ingest.py: (pct, ref_desc) or None."""
+    global _warned_no_refuse_table
+    try:
+        row = conn.execute("SELECT pct, ref_desc FROM refuse WHERE fdc_id = ?", (fdc_id,)).fetchone()
+    except sqlite3.OperationalError:
+        if not _warned_no_refuse_table:
+            print("note: DB has no refuse table — re-run ingest.py for as-purchased scaling", file=sys.stderr)
+            _warned_no_refuse_table = True
+        return None
+    return None if row is None or row[0] <= 0 else (row[0], row[1])
+
+
 TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 
@@ -162,10 +214,10 @@ def _match_score(query_tokens: list[str], desc_tokens: list[str]) -> float:
     return best / len(query_tokens) - 3.0 * (len(desc_tokens) - len(query_tokens))
 
 
-def pick_food(name: str, foods: list[Food]) -> Food:
+def _rank(name: str, foods: list[Food]) -> list[tuple[float, Food]]:
     query_tokens = _tokens(name)
     if not query_tokens:
-        die(f"no searchable tokens in {name!r}")
+        return []
     scored = []
     for food in foods:
         desc_tokens = _tokens(food.description)
@@ -182,19 +234,38 @@ def pick_food(name: str, foods: list[Food]) -> Food:
             item[1].description.lower(),
         )
     )
-    ranked = scored[:10]
+    return scored[:15]
+
+
+def pick_food(name: str, foods: list[Food]) -> Food:
+    if not _tokens(name):
+        die(f"no searchable tokens in {name!r}")
+    query = name
+    ranked = _rank(query, foods)
     if not ranked:
         die(f"no matches for {name!r}")
-    print(f'\nNo alias for "{name}" — top matches:')
-    for i, (score, food) in enumerate(ranked, 1):
-        print(f"  {i:2}. [{food.fdc_id}] {food.description}  ({type_tag(food.data_type)}, {score:.1f})")
     while True:
+        searching = f' — searching "{query}"' if query != name else ""
+        print(f'\nNo alias for "{name}"{searching} — top matches:')
+        for i, (score, food) in enumerate(ranked, 1):
+            print(f"  {i:2}. [{food.fdc_id}] {food.description}  ({type_tag(food.data_type)}, {score:.1f})")
         try:
-            choice = input(f"Pick 1-{len(ranked)}, q to quit: ").strip().lower()
+            choice = input(f"Pick 1-{len(ranked)}, s to search again, q to quit: ").strip().lower()
         except EOFError:
             die(f"no selection for {name!r}")
         if choice == "q":
             die(f"no selection for {name!r}")
+        if choice == "s":
+            try:
+                new_query = input("Search: ").strip()
+            except EOFError:
+                die(f"no selection for {name!r}")
+            if new_query:
+                query = new_query
+                ranked = _rank(query, foods)
+                if not ranked:
+                    die(f"no matches for {query!r}")
+            continue
         if choice.isdigit() and 1 <= int(choice) <= len(ranked):
             return ranked[int(choice) - 1][1]
         print("  invalid choice")
@@ -288,11 +359,15 @@ def render_table(rows: list[tuple[str, float, dict[str, float | None]]]) -> None
         print("  ".join(c.ljust(widths[0]) if i == 0 else c.rjust(w) for i, (c, w) in enumerate(zip(cell, widths))))
 
 
-def render_all(conn: sqlite3.Connection, resolved: list[tuple[Food, float]]) -> None:
+def render_all(conn: sqlite3.Connection, sections: list[tuple[Food, float, float, float]]) -> None:
+    """sections: (food, edible grams, as-purchased grams, refuse pct)."""
     meta = nutrient_meta(conn)
-    for food, grams in resolved:
+    for food, grams, ap_grams, pct in sections:
+        weight = f"{grams:g} g"
+        if pct:
+            weight = f"{ap_grams:g} g as purchased − {pct:g}% → {grams:g} g edible"
+        print(f"\n== {food.description}  ({type_tag(food.data_type)}, fdc:{food.fdc_id}, {weight}) ==")
         vals = nutrients_for(conn, food.fdc_id)
-        print(f"\n== {food.description}  ({type_tag(food.data_type)}, fdc:{food.fdc_id}, {grams:g} g) ==")
         if not vals:
             print("  (no nutrient rows)")
             continue
@@ -307,9 +382,12 @@ def render_all(conn: sqlite3.Connection, resolved: list[tuple[Food, float]]) -> 
             print(f"  {label:<52}{unit:<8}{fmt(per100):>10}{fmt(total):>10}")
 
 
-def print_footer(meta: dict[str, str]) -> None:
+def print_footer(meta: dict[str, str], conversions: list[tuple[str, float, float, str | None, float]]) -> None:
     print()
     print("kcal = energy; sodium in mg; all other nutrients in g.")
+    for label, ap_grams, pct, ref_desc, edible in conversions:
+        desc = f" ({ref_desc})" if ref_desc else ""
+        print(f"{label}: {ap_grams:g} g as purchased − {pct:g}%{desc} → {edible:g} g edible.")
     if meta:
         print(
             f"Source: USDA FoodData Central (SR Legacy + Foundation Foods), "
@@ -358,10 +436,11 @@ def main() -> None:
     foods = load_foods(conn)
     foods_by_id = {food.fdc_id: food for food in foods}
     aliases = load_aliases()
+    refuse = load_refuse()
     mono_id = nutrient_id_by_name(conn, MUFA_NAME, "mono")
     poly_id = nutrient_id_by_name(conn, PUFA_NAME, "poly")
 
-    resolved: list[tuple[Food, float, str]] = []
+    resolved: list[tuple[Food, float, str, bool]] = []
     for text, source in specs:
         name, grams = parse_ingredient(text, source)
         fdc_id = parse_spec(name)
@@ -380,20 +459,43 @@ def main() -> None:
             if food is None:
                 food = pick_food(name, foods)
                 save_alias(name, food.fdc_id, aliases)
+                suggestion = db_refuse(conn, food.fdc_id)
+                if suggestion is not None and name not in refuse:
+                    pct, ref_desc = suggestion
+                    offered = f" ({ref_desc})" if ref_desc else ""
+                    try:
+                        answer = input(
+                            f"SR28 refuse for {food.description}: {pct:g}%{offered}"
+                            f' — scale "{name}" by this? [Y/n] '
+                        ).strip().lower()
+                    except EOFError:
+                        answer = "n"
+                    if answer in ("", "y", "yes"):
+                        save_refuse(name, float(pct), refuse)
         label = food.description if fdc_id is not None else name
-        resolved.append((food, grams, label))
+        resolved.append((food, grams, label, fdc_id is None))
 
     if args.all:
-        render_all(conn, [(food, grams) for food, grams, _ in resolved])
-        print_footer(db_meta(conn))
+        sections = []
+        for food, grams, label, from_name in resolved:
+            pct = refuse.get(label, 0.0) if from_name else 0.0
+            sections.append((food, grams * (1 - pct / 100), grams, pct))
+        render_all(conn, sections)
+        print_footer(db_meta(conn), [])
         return
 
     rows = []
-    for food, grams, label in resolved:
+    conversions = []
+    for food, grams, label, from_name in resolved:
+        pct = refuse.get(label, 0.0) if from_name else 0.0
+        edible = grams * (1 - pct / 100)
         vals = nutrients_for(conn, food.fdc_id)
-        rows.append((label, grams, scaled_row(vals, grams, mono_id, poly_id)))
+        rows.append((label, edible, scaled_row(vals, edible, mono_id, poly_id)))
+        if pct:
+            ref = db_refuse(conn, food.fdc_id)
+            conversions.append((label, grams, pct, ref[1] if ref else None, edible))
     render_table(rows)
-    print_footer(db_meta(conn))
+    print_footer(db_meta(conn), conversions)
 
 
 if __name__ == "__main__":

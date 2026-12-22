@@ -8,17 +8,22 @@ Python 3.11+, no packaging layer.
 ## Files
 
 - `ingest.py` — downloads the FDC bundle, stream-extracts 3 CSVs, rebuilds
-  `foodcalc.db` (SQLite). Idempotent: full rebuild every run.
+  `foodcalc.db` (SQLite), and ingests SR28 FOOD_DES refuse percentages.
+  Idempotent: full rebuild every run.
 - `nutr.py` — CLI: per-ingredient nutrient table + TOTAL row.
 - `aliases.toml` — committed; flat TOML string -> fdc_id map written by nutr.py
   on picker picks.
-- `foodcalc.db`, `FoodData_Central_csv_*.zip` — generated, gitignored.
+- `refuse.toml` — committed; flat TOML string -> refuse % map (as-purchased
+  scaling), seeded by hand + opt-in prompts at pick time, edited freely.
+- `foodcalc.db`, `FoodData_Central_csv_*.zip`, `SR28_FOOD_DES.txt` — generated,
+  gitignored.
 
 ## Commands
 
-- `uv run ingest.py [--reuse] [--bundle-date YYYY-MM-DD]` — ~463 MB download +
-  DB rebuild, takes minutes. Default re-downloads the bundle; `--reuse` uses
-  the cached zip when present. Pinned bundle date: 2026-10-29.
+- `uv run ingest.py [--reuse] [--bundle-date YYYY-MM-DD] [--no-refuse]` —
+  ~463 MB download + DB rebuild, takes minutes. Default re-downloads the
+  bundle; `--reuse` uses the cached zip when present. Pinned bundle date:
+  2026-10-29.
 - `uv run nutr.py "chicken breast 300" "rice, white 200" "olive oil 15" [--all]`
 - `uv run nutr.py --file chili.txt` — one `name grams` line each, optional `g`
   suffix, `#` comments and blank lines ignored.
@@ -61,14 +66,25 @@ Ingest re-checks every id below (`REQUIRED_NUTRIENTS` in ingest.py).
 
 - Values scale from per-100 g data by weight. Nulls print `-`, excluded from
   totals. Energy shown as kcal only; sodium in mg; everything else in g.
-- Lookup: rapidfuzz ranked numbered picker over food descriptions; picker
-  score = mean per-token rapidfuzz ratio minus a brevity penalty (3/token).
-  On score ties Foundation Foods rank above SR Legacy (newer data). Raw/cooked
-  forms are separate foods — show both, user picks, no cooking-loss modeling.
+- Lookup: rapidfuzz ranked numbered picker (top 15) over food descriptions;
+  `s` re-searches with a new query while the original name keeps becoming the
+  alias. Picker score = mean per-token rapidfuzz ratio minus a brevity penalty
+  (3/token). On score ties Foundation Foods rank above SR Legacy (newer data).
+  Raw/cooked forms are separate foods — show both, user picks, no cooking-loss
+  modeling. Search by part name ("chicken thigh", "broilers or fryers");
+  descriptions never say "whole" — alias it once and reuse.
+- As-purchased scaling: refuse.toml holds refuse % per typed name (the
+  inedible share of purchased weight: bone, peel, ...). At pick time the SR28
+  FOOD_DES value is offered once (DB `refuse` table, 1,871 rows) and stored
+  only after Y — never auto-applied. Nutrients scale from edible grams; the
+  `g` column shows edible; the footer lists conversions; `0` disables a name.
+- Known SR28 refuse defects (recorded in refuse.toml): raw thigh has no
+  value → 33 (from its roasted record); drumstick raw says 66 (doubled
+  33+33) → corrected to 33.
 - Raw FDC ids accepted in args and recipe files: `44213 300` or `fdc:44213 300`.
 - Unknown recipe names prompt interactively, one at a time; EOF/q aborts.
-- aliases.toml is written with f-strings (do NOT add tomli_w); reading uses
-  stdlib tomllib.
+- aliases.toml and refuse.toml are written with f-strings (do NOT add
+  tomli_w); reading uses stdlib tomllib.
 
 ## Conventions
 
