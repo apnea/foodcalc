@@ -290,7 +290,6 @@ def parse_cofid(path: Path) -> tuple[list[tuple], list[tuple]]:
 
     prox_rows, prox_idx = sheet("1.3 Proximates")
     inorg_rows, inorg_idx = sheet("1.4 Inorganics")
-    sfa_rows, sfa_idx = sheet("1.8 (SFA per 100gFood)")
     mufa_rows, mufa_idx = sheet("1.10 (MUFA per 100gFood)")
     pufa_rows, pufa_idx = sheet("1.12 (PUFA per 100gFood)")
 
@@ -306,7 +305,6 @@ def parse_cofid(path: Path) -> tuple[list[tuple], list[tuple]]:
 
     prox = by_code(prox_rows, prox_idx)
     inorg = by_code(inorg_rows, inorg_idx)
-    sfa = by_code(sfa_rows, sfa_idx)
     mufa = by_code(mufa_rows, mufa_idx)
     pufa = by_code(pufa_rows, pufa_idx)
 
@@ -326,7 +324,6 @@ def parse_cofid(path: Path) -> tuple[list[tuple], list[tuple]]:
         for rows_map, idx_, col_map in (
             (prox, prox_idx, dict(COFID_PROXIMATES)),
             (inorg, inorg_idx, {sodium_col: 1093}),
-            (sfa, sfa_idx, {}),
             (mufa, mufa_idx, dict(COFID_MUFA)),
             (pufa, pufa_idx, dict(COFID_PUFA)),
         ):

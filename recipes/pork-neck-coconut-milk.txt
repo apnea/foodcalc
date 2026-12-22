@@ -1,5 +1,5 @@
-# does work?
-
+# pork neck (collar) in coconut milk
+# CoFID "weighed with bone" rows are per as-purchased gram — no bone math.
 pork 500
 coconut milk 400
 salt 1

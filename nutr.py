@@ -18,7 +18,7 @@ Usage:
   nutr.py "chicken breast 300" "rice, white 200" "olive oil 15"
   nutr.py --file chili.txt
   nutr.py --file chili.txt --repick            # re-pick every aliased name
-  nutr.py --file chili.txt --repick chicken wings
+  nutr.py --file chili.txt --repick "chicken wings"
   nutr.py --all "butter 10"
 
 Ingredient specs are "name grams" (grams may be a float; recipe files allow a
@@ -177,6 +177,7 @@ def save_refuse(name: str, pct: float, refuse: dict[str, float]) -> None:
     lines = [
         "# refuse: % of as-purchased weight that is inedible (bone, peel, ...).",
         "# Keyed by typed ingredient name; \"0\" disables scaling for that name.",
+        "# Applies to SR Legacy foods only (CoFID weighed-with rows need none).",
         "# Values are offered once at pick time from SR28 FOOD_DES (via ingest.py);",
         "# edit freely. Known SR28 quirks: raw chicken thigh has no refuse value",
         "# (33% used here, taken from its roasted record); drumstick raw says 66%",
@@ -222,7 +223,8 @@ def _match_score(query_tokens: list[str], desc_tokens: list[str]) -> float:
 
 
 # SR Legacy brand/restaurant/commodity snapshots — down-ranked so they never
-# crowd the suggestions (they stay reachable by fdc id or deeper scrolling).
+# crowd the suggestions. Entries whose penalized score drops to 0 are excluded
+# entirely (still reachable by fdc id).
 BRAND_PREFIXES = (
     "KFC", "BURGER KING", "MCDONALD", "PIZZA HUT", "POPEYES", "WENDY",
     "TACO BELL", "SUBWAY", "ARBYS", "ARBY'S", "SONIC", "CHICK-FIL-A",
@@ -518,8 +520,9 @@ def main() -> None:
         print(f"note: --repick {name!r} is not among this run's ingredients", file=sys.stderr)
 
     def refuse_pct(food: Food, label: str, from_name: bool) -> float:
-        # CoFID "weighed with bone/skin" rows are already per as-purchased gram
-        if not from_name or food.data_type == "cofid":
+        # SR Legacy rows only: CoFID "weighed with bone/skin" rows are already
+        # per as-purchased gram, and Foundation rows have no refuse data.
+        if not from_name or food.data_type != "sr_legacy_food":
             return 0.0
         return refuse.get(label, 0.0)
 

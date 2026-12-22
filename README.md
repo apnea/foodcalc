@@ -21,7 +21,7 @@ uv run nutr.py "chicken breast 300" "rice, white 200" "olive oil 15"
 
 ```sh
 uv run nutr.py "chicken thigh, bone-in 600"          # grams as bought
-uv run nutr.py --file recipes/pork-neck-cocnut-milk.txt
+uv run nutr.py --file recipes/pork-neck-coconut-milk.txt
 uv run nutr.py --file recipes/chicken-stock.txt --repick   # re-pick all aliases
 uv run nutr.py --repick "coconut milk" "coconut milk 400"  # re-pick one alias
 uv run nutr.py --all "walnuts 30"                    # every nutrient, per food
