@@ -37,6 +37,7 @@ import sys
 import time
 import urllib.request
 import zipfile
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -244,6 +245,34 @@ def norm_desc(s: str) -> str:
     return " ".join(s.lower().split())
 
 
+# Minimum share of CoFID foods that must carry each mapped nutrient. Floors
+# derive from the 2021 file as first ingested (2026-12-22): proximates/totals
+# ~99%/90%, FA chains sparse by design (only where analyzed). A mapped column
+# that silently goes empty (wrong header name, parser drift) fails the gate.
+COFID_COVERAGE_FLOORS = {
+    1008: 0.90, 1003: 0.90, 1004: 0.90, 1005: 0.90, 1009: 0.50, 1093: 0.90,
+    2000: 0.50, 1079: 0.50, 1258: 0.80, 1292: 0.80, 1293: 0.80,
+    1268: 0.10, 1269: 0.10, 1408: 0.10, 1270: 0.10, 1278: 0.10, 1280: 0.10, 1272: 0.10,
+}
+
+
+def check_cofid_coverage(cofid_foods: list[tuple], cofid_nutrients: list[tuple]) -> None:
+    total = len(cofid_foods)
+    counts = Counter(nid for _f, nid, _a in cofid_nutrients)
+    log("CoFID nutrient coverage (foods with a value / total):")
+    below = []
+    for nid, floor in sorted(COFID_COVERAGE_FLOORS.items()):
+        frac = counts.get(nid, 0) / total if total else 0.0
+        mark = "" if frac >= floor else "  <-- BELOW GATE"
+        log(f"  {nid}: {counts.get(nid, 0):,}/{total:,} ({frac:.0%}){mark}")
+        if frac < floor:
+            below.append(f"{nid} < {floor:.0%}")
+    if below:
+        raise RuntimeError(
+            "CoFID nutrient coverage below gate — parser or column mapping broken: " + ", ".join(below)
+        )
+
+
 def parse_food_des(text: str) -> dict[str, tuple[int, str | None]]:
     """SR28 FOOD_DES: ~NDB~^~FdGrp~^~Long_Desc~^~Shrt~^~Com~^~Manuf~^~Survey~^~Ref_desc~^~Refuse~^..."""
     out: dict[str, tuple[int, str | None]] = {}
@@ -424,6 +453,7 @@ def build(tmp_db: Path, zip_path: Path, bundle_date: str, download_date: str,
                 log(f"CoFID: {len(cofid_foods):,} foods, {len(cofid_nutrients):,} nutrient rows")
                 if len(cofid_foods) < 2000:
                     raise RuntimeError(f"CoFID coverage implausibly low ({len(cofid_foods):,}) — check {COFID_URL}")
+                check_cofid_coverage(cofid_foods, cofid_nutrients)
 
             # SR28 refuse — suggestion data only; nutr.py applies it opt-in per name.
             if food_des_text is None:
