@@ -330,6 +330,7 @@ def scaled_row(vals: dict[int, float], grams: float, mono_id: int, poly_id: int)
     if aa is not None:
         omega6.append(aa)
 
+    carbs = get(CARBS)
     return {
         "kcal": get(KCAL_IDS),
         "protein": get(PROTEIN),
@@ -340,7 +341,9 @@ def scaled_row(vals: dict[int, float], grams: float, mono_id: int, poly_id: int)
         "omega-3": summed(OMEGA3_IDS),
         "omega-6": None if not omega6 else sum(omega6) * grams / 100,
         "oleic": get(OLEIC),
-        "carbs": get(CARBS),
+        # by-difference carbs can come out negative for some Foundation rows
+        # (water+protein+fat exceed 100) — physically meaningless, clamp to 0
+        "carbs": None if carbs is None else max(carbs, 0.0),
         "starch": get(STARCH),
         "sugars": get(SUGARS_IDS),
         "fiber": get(FIBER),
