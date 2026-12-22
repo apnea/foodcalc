@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = ">=3.11"
-# dependencies = []
+# dependencies = [
+#     "openpyxl==3.1.5",
+# ]
 # ///
-"""Build foodcalc.db from the USDA FoodData Central full CSV bundle.
+"""Build foodcalc.db from the USDA FoodData Central full CSV bundle plus the
+UK McCance & Widdowson CoFID 2021 dataset.
 
-Downloads the single full bundle zip (~463 MB) unless present, stream-extracts
-food.csv, food_nutrient.csv and nutrient.csv from it, keeps SR Legacy +
-Foundation Foods only, and rebuilds the SQLite database from scratch. Also
-ingests SR28 FOOD_DES refuse percentages (frozen data) as suggestion values
-for as-purchased scaling; see nutr.py / refuse.toml.
+Downloads the single full FDC bundle zip (~463 MB) unless present,
+stream-extracts food.csv, food_nutrient.csv and nutrient.csv from it, keeps
+SR Legacy + Foundation Foods only, and rebuilds the SQLite database from
+scratch. Also ingests SR28 FOOD_DES refuse percentages (frozen data) as
+suggestion values for as-purchased scaling, and the CoFID 2021 Excel file
+(4.4 MB) as a second, cooking-oriented food source (source tag 'cofid',
+nutrients mapped to foodcalc's nutrient ids, synthetic ids 90_000_000+).
 
 Idempotent: re-running re-downloads the fresh bundle (--reuse skips the
 download when the zip is already on disk), rebuilds the DB, and stamps
@@ -17,7 +22,7 @@ bundle date + download date into the meta table (the CLI footer cites them;
 CC0 asks for citation). See AGENTS.md.
 
 Usage:
-  python ingest.py [--bundle-date YYYY-MM-DD] [--reuse] [--no-refuse]
+  python ingest.py [--bundle-date YYYY-MM-DD] [--reuse] [--no-refuse] [--no-cofid]
 """
 
 from __future__ import annotations
@@ -46,6 +51,37 @@ DATA_TYPES = {"sr_legacy_food", "foundation_food"}
 # at pick time (nutr.py never applies it automatically).
 REFUSE_URL = "https://www.ars.usda.gov/ARSUserFiles/80400525/Data/SR/SR28/asc/FOOD_DES.txt"
 FOOD_DES_PATH = SCRIPT_DIR / "SR28_FOOD_DES.txt"
+# CoFID 2021 (McCance & Widdowson, OGL v3.0) — second, cooking-oriented source.
+# "weighed with bone/skin/shells" rows are already per as-purchased gram.
+COFID_URL = ("https://assets.publishing.service.gov.uk/media/60538b91e90e07527df82ae4/"
+             "McCance_Widdowsons_Composition_of_Foods_Integrated_Dataset_2021..xlsx")
+COFID_PATH = SCRIPT_DIR / "cofid2021.xlsx"
+COFID_BASE_ID = 90_000_000
+
+# CoFID column -> foodcalc nutrient id (units match: g per 100 g, sodium mg).
+COFID_PROXIMATES = {
+    "Energy (kcal) (kcal)": 1008,
+    "Protein (g)": 1003,
+    "Fat (g)": 1004,
+    "Carbohydrate (g)": 1005,  # monosaccharide equivalents (~5% above by-weight)
+    "Starch (g)": 1009,
+    "Total sugars (g)": 2000,
+    "AOAC fibre (g)": 1079,
+    "Satd FA /100g fd (g)": 1258,
+    "Mono FA /100g food (g)": 1292,
+    "Poly FA /100g food (g)": 1293,
+}
+COFID_MUFA = {
+    "cis C18:1 /100g food (g)": 1268,          # oleic
+}
+COFID_PUFA = {
+    "cis n-6 C18:2 /100g food (g)": 1269,      # linoleic
+    "cis n-6 C20:4 /100g food (g)": 1408,      # arachidonic
+    "cis n-3 C18:3 /100g food (g)": 1270,      # ALA
+    "cis n-3 C20:5 /100g food (g)": 1278,      # EPA
+    "cis n-3 C22:5 /100g food (g)": 1280,      # DPA
+    "cis n-3 C22:6 /100g food (g)": 1272,      # DHA
+}
 
 # Nutrient ids foodcalc relies on (AGENTS.md has the full table). Expected
 # values are (lowercase substring required in the nutrient name, lowercase
@@ -94,7 +130,8 @@ SCHEMA = """
 CREATE TABLE foods (
     fdc_id      INTEGER PRIMARY KEY,
     data_type   TEXT NOT NULL,
-    description TEXT NOT NULL
+    description TEXT NOT NULL,
+    src_code    TEXT
 );
 CREATE TABLE nutrient (
     id           INTEGER PRIMARY KEY,
@@ -223,7 +260,90 @@ def parse_food_des(text: str) -> dict[str, tuple[int, str | None]]:
     return out
 
 
-def build(tmp_db: Path, zip_path: Path, bundle_date: str, download_date: str, food_des_text: str | None) -> int:
+def parse_cofid(path: Path) -> tuple[list[tuple], list[tuple]]:
+    """CoFID xlsx -> (foods, nutrients) rows; foods tagged data_type 'cofid'.
+
+    Sheets are joined by Food Code; names/units follow CoFID 2021 (data starts
+    at row 4 under a three-row header). 'Tr' maps to 0, 'N'/blank to absent.
+    """
+    import openpyxl
+
+    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+
+    def sheet(name: str):
+        rows = list(wb[name].iter_rows(values_only=True))
+        idx = {str(h).strip(): i for i, h in enumerate(rows[0]) if h}
+        return rows[3:], idx
+
+    def value(cell):
+        if cell is None:
+            return None
+        if isinstance(cell, (int, float)):
+            return float(cell)
+        s = str(cell).strip()
+        if s == "Tr":
+            return 0.0
+        try:
+            return float(s)
+        except ValueError:
+            return None
+
+    prox_rows, prox_idx = sheet("1.3 Proximates")
+    inorg_rows, inorg_idx = sheet("1.4 Inorganics")
+    sfa_rows, sfa_idx = sheet("1.8 (SFA per 100gFood)")
+    mufa_rows, mufa_idx = sheet("1.10 (MUFA per 100gFood)")
+    pufa_rows, pufa_idx = sheet("1.12 (PUFA per 100gFood)")
+
+    def by_code(rows_, idx_):
+        # Inorganics' first header cell is ' ' instead of 'Food Code'
+        code_idx = idx_.get("Food Code", 0)
+        out = {}
+        for r in rows_:
+            code = r[code_idx]
+            if code is not None:
+                out[str(code).strip()] = r
+        return out
+
+    prox = by_code(prox_rows, prox_idx)
+    inorg = by_code(inorg_rows, inorg_idx)
+    sfa = by_code(sfa_rows, sfa_idx)
+    mufa = by_code(mufa_rows, mufa_idx)
+    pufa = by_code(pufa_rows, pufa_idx)
+
+    sodium_col = next((h for h in inorg_idx if str(h).startswith("Sodium")), None)
+    if sodium_col is None:
+        raise RuntimeError("CoFID Inorganics sheet has no Sodium column")
+
+    foods: list[tuple] = []
+    nutrients: list[tuple] = []
+    fid = COFID_BASE_ID
+    for code in sorted(prox):
+        row = prox[code]
+        name = row[prox_idx["Food Name"]]
+        if not name:
+            continue
+        foods.append((fid, "cofid", str(name).strip(), code))
+        for rows_map, idx_, col_map in (
+            (prox, prox_idx, dict(COFID_PROXIMATES)),
+            (inorg, inorg_idx, {sodium_col: 1093}),
+            (sfa, sfa_idx, {}),
+            (mufa, mufa_idx, dict(COFID_MUFA)),
+            (pufa, pufa_idx, dict(COFID_PUFA)),
+        ):
+            sheet_row = rows_map.get(code)
+            if sheet_row is None:
+                continue
+            for col, nid in col_map.items():
+                if col in idx_:
+                    v = value(sheet_row[idx_[col]])
+                    if v is not None:
+                        nutrients.append((fid, nid, v))
+        fid += 1
+    return foods, nutrients
+
+
+def build(tmp_db: Path, zip_path: Path, bundle_date: str, download_date: str,
+          food_des_text: str | None, cofid_data: tuple[list[tuple], list[tuple]] | None) -> int:
     started = time.monotonic()
     conn: sqlite3.Connection | None = None
     try:
@@ -257,7 +377,7 @@ def build(tmp_db: Path, zip_path: Path, bundle_date: str, download_date: str, fo
                 if data_type in DATA_TYPES:
                     foods.append((int(row[idx["fdc_id"]]), data_type, row[idx["description"]]))
                     type_counts[data_type] = type_counts.get(data_type, 0) + 1
-            conn.executemany("INSERT INTO foods VALUES (?,?,?)", foods)
+            conn.executemany("INSERT INTO foods VALUES (?,?,?,NULL)", foods)
             for data_type, count in sorted(type_counts.items()):
                 log(f"food.csv: {count:,} {data_type}")
             log(f"food.csv: {len(foods):,} foods kept")
@@ -296,16 +416,30 @@ def build(tmp_db: Path, zip_path: Path, bundle_date: str, download_date: str, fo
                 inserted += len(rows)
             log(f"food_nutrient.csv: {scanned:,} rows scanned, {inserted:,} kept ({time.monotonic() - started:.0f}s)")
 
+            # CoFID 2021 — second source, cooking-oriented cut names,
+            # as-purchased ("weighed with bone") rows included.
+            if cofid_data is None:
+                log("CoFID: skipped (--no-cofid)")
+            else:
+                cofid_foods, cofid_nutrients = cofid_data
+                conn.executemany("INSERT INTO foods VALUES (?,?,?,?)", cofid_foods)
+                conn.executemany("INSERT OR IGNORE INTO food_nutrient VALUES (?,?,?)", cofid_nutrients)
+                log(f"CoFID: {len(cofid_foods):,} foods, {len(cofid_nutrients):,} nutrient rows")
+                if len(cofid_foods) < 2000:
+                    raise RuntimeError(f"CoFID coverage implausibly low ({len(cofid_foods):,}) — check {COFID_URL}")
+
             # SR28 refuse — suggestion data only; nutr.py applies it opt-in per name.
             if food_des_text is None:
                 log("SR28 refuse: skipped (--no-refuse)")
             else:
                 sr = parse_food_des(food_des_text)
                 refuse_rows = []
-                for fid, _dtype, desc in foods:
-                    hit = sr.get(norm_desc(desc))
+                for fdc_id_, dtype_, desc_ in ((f[0], f[1], f[2]) for f in foods):
+                    if dtype_ != "sr_legacy_food":
+                        continue
+                    hit = sr.get(norm_desc(desc_))
                     if hit:
-                        refuse_rows.append((fid, hit[0], hit[1]))
+                        refuse_rows.append((fdc_id_, hit[0], hit[1]))
                 conn.executemany("INSERT OR REPLACE INTO refuse VALUES (?,?,?)", refuse_rows)
                 log(f"SR28 FOOD_DES: {len(sr):,} items with refuse > 0, {len(refuse_rows):,} matched to foods")
                 if len(refuse_rows) < 500:
@@ -335,6 +469,8 @@ def main() -> None:
                     help="use the cached zip if present instead of re-downloading")
     ap.add_argument("--no-refuse", action="store_true",
                     help="skip the SR28 refuse table (no as-purchased scaling suggestions)")
+    ap.add_argument("--no-cofid", action="store_true",
+                    help="skip the CoFID 2021 UK dataset (second source)")
     args = ap.parse_args()
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", args.bundle_date):
         sys.exit("--bundle-date must be YYYY-MM-DD")
@@ -356,6 +492,16 @@ def main() -> None:
             download(REFUSE_URL, FOOD_DES_PATH)
         food_des_text = FOOD_DES_PATH.read_text(encoding="iso-8859-1")
 
+    cofid_data = None
+    if args.no_cofid:
+        log("skipping CoFID ingest (--no-cofid)")
+    else:
+        if COFID_PATH.exists():
+            log(f"reusing cached {COFID_PATH.name}")
+        else:
+            download(COFID_URL, COFID_PATH)
+        cofid_data = parse_cofid(COFID_PATH)
+
     bundle_date = re.search(r"(\d{4}-\d{2}-\d{2})", zip_path.name).group(1)
     download_date = datetime.fromtimestamp(zip_path.stat().st_mtime, timezone.utc).date().isoformat()
 
@@ -363,7 +509,7 @@ def main() -> None:
     tmp_db.unlink(missing_ok=True)
     started = time.monotonic()
     try:
-        build(tmp_db, zip_path, bundle_date, download_date, food_des_text)
+        build(tmp_db, zip_path, bundle_date, download_date, food_des_text, cofid_data)
     except BaseException:
         tmp_db.unlink(missing_ok=True)
         raise
