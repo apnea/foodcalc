@@ -5,19 +5,24 @@
 #     "rapidfuzz==4.0.1",
 # ]
 # ///
-"""nutr — personal nutrition calculator over USDA FoodData Central.
+"""nutr — personal nutrition calculator over USDA FoodData Central + CoFID.
 
 Prints a per-ingredient nutrient table plus a TOTAL row, scaled from
 per-100 g data by weight. As-purchased weights (bone-in, unpeeled) scale to
 edible via refuse.toml percentages, offered from SR28 data at pick time.
+Foods come from SR Legacy, Foundation Foods and the UK CoFID 2021 dataset
+(source tags shown; CoFID "weighed with bone" rows are already per purchased
+gram).
 
 Usage:
   nutr.py "chicken breast 300" "rice, white 200" "olive oil 15"
   nutr.py --file chili.txt
+  nutr.py --file chili.txt --repick            # re-pick every aliased name
+  nutr.py --file chili.txt --repick chicken wings
   nutr.py --all "butter 10"
 
 Ingredient specs are "name grams" (grams may be a float; recipe files allow a
-trailing 'g' suffix) or a raw FDC id: "44213 300" / "fdc:44213 300".
+trailing 'g' suffix) or a raw food id: "44213 300" / "fdc:44213 300".
 Unknown names open a ranked fuzzy picker; picks persist in aliases.toml next
 to this script. Data comes from foodcalc.db built by ingest.py (AGENTS.md).
 """
@@ -77,6 +82,8 @@ class Food(NamedTuple):
 
 
 def type_tag(data_type: str) -> str:
+    if data_type == "cofid":
+        return "cofid UK"
     return "foundation" if data_type == "foundation_food" else "sr legacy"
 
 
@@ -214,6 +221,17 @@ def _match_score(query_tokens: list[str], desc_tokens: list[str]) -> float:
     return best / len(query_tokens) - 3.0 * (len(desc_tokens) - len(query_tokens))
 
 
+# SR Legacy brand/restaurant/commodity snapshots — down-ranked so they never
+# crowd the suggestions (they stay reachable by fdc id or deeper scrolling).
+BRAND_PREFIXES = (
+    "KFC", "BURGER KING", "MCDONALD", "PIZZA HUT", "POPEYES", "WENDY",
+    "TACO BELL", "SUBWAY", "ARBYS", "ARBY'S", "SONIC", "CHICK-FIL-A",
+    "LONG JOHN SILVER", "PANDA EXPRESS", "SCHOOL LUNCH", "USDA COMMODITY",
+    "BABYFOOD", "OSCAR MAYER", "HEINZ",
+)
+BRAND_PENALTY = 12.0
+
+
 def _rank(name: str, foods: list[Food]) -> list[tuple[float, Food]]:
     query_tokens = _tokens(name)
     if not query_tokens:
@@ -223,7 +241,7 @@ def _rank(name: str, foods: list[Food]) -> list[tuple[float, Food]]:
         desc_tokens = _tokens(food.description)
         if not desc_tokens:
             continue
-        score = _match_score(query_tokens, desc_tokens)
+        score = _match_score(query_tokens, desc_tokens) + _brand_penalty(food.description)
         if score > 0:
             scored.append((score, food))
     scored.sort(
@@ -235,6 +253,10 @@ def _rank(name: str, foods: list[Food]) -> list[tuple[float, Food]]:
         )
     )
     return scored[:15]
+
+
+def _brand_penalty(description: str) -> float:
+    return -BRAND_PENALTY if description.upper().startswith(BRAND_PREFIXES) else 0.0
 
 
 def pick_food(name: str, foods: list[Food]) -> Food:
@@ -382,12 +404,20 @@ def render_all(conn: sqlite3.Connection, sections: list[tuple[Food, float, float
             print(f"  {label:<52}{unit:<8}{fmt(per100):>10}{fmt(total):>10}")
 
 
-def print_footer(meta: dict[str, str], conversions: list[tuple[str, float, float, str | None, float]]) -> None:
+def print_footer(meta: dict[str, str],
+                 conversions: list[tuple[str, float, float, str | None, float]],
+                 resolved_lines: list[tuple[str, Food]],
+                 has_cofid: bool) -> None:
     print()
     print("kcal = energy; sodium in mg; all other nutrients in g.")
     for label, ap_grams, pct, ref_desc, edible in conversions:
         desc = f" ({ref_desc})" if ref_desc else ""
         print(f"{label}: {ap_grams:g} g as purchased − {pct:g}%{desc} → {edible:g} g edible.")
+    for label, food in resolved_lines:
+        print(f"{label}: [{food.fdc_id}] {food.description}")
+    if has_cofid:
+        print("UK data: McCance and Widdowson's Composition of Foods Integrated Dataset 2021 "
+              "(Open Government Licence v3.0).")
     if meta:
         print(
             f"Source: USDA FoodData Central (SR Legacy + Foundation Foods), "
@@ -414,6 +444,8 @@ def main() -> None:
                     help="recipe file: one 'name grams' per line (optional g suffix); # comments and blank lines ignored")
     ap.add_argument("-a", "--all", action="store_true",
                     help="dump every nutrient each selected food has")
+    ap.add_argument("--repick", action="append", nargs="?", const="*", default=None, metavar="NAME",
+                    help="re-open the picker for an aliased name (repeatable; bare --repick re-picks every aliased name in this run)")
     args = ap.parse_args()
 
     specs: list[tuple[str, str]] = []
@@ -441,6 +473,10 @@ def main() -> None:
     poly_id = nutrient_id_by_name(conn, PUFA_NAME, "poly")
 
     resolved: list[tuple[Food, float, str, bool]] = []
+    repick = args.repick or []
+    repick_all = "*" in repick
+    repick_names = {name for name in repick if name != "*"}
+    used_names: set[str] = set()
     for text, source in specs:
         name, grams = parse_ingredient(text, source)
         fdc_id = parse_spec(name)
@@ -450,8 +486,9 @@ def main() -> None:
             if food is None:
                 die(f"{source}: no food with fdc_id {fdc_id}")
         else:
-            alias_id = aliases.get(name)
-            if alias_id is not None:
+            used_names.add(name)
+            if name in aliases and not (repick_all or name in repick_names):
+                alias_id = aliases[name]
                 food = foods_by_id.get(alias_id)
                 if food is None:
                     print(f"note: alias {name!r} points to fdc {alias_id}, not in the DB; picking again",
@@ -474,20 +511,28 @@ def main() -> None:
                         save_refuse(name, float(pct), refuse)
         label = food.description if fdc_id is not None else name
         resolved.append((food, grams, label, fdc_id is None))
+    for name in sorted(repick_names - used_names):
+        print(f"note: --repick {name!r} is not among this run's ingredients", file=sys.stderr)
+
+    def refuse_pct(food: Food, label: str, from_name: bool) -> float:
+        # CoFID "weighed with bone/skin" rows are already per as-purchased gram
+        if not from_name or food.data_type == "cofid":
+            return 0.0
+        return refuse.get(label, 0.0)
 
     if args.all:
         sections = []
         for food, grams, label, from_name in resolved:
-            pct = refuse.get(label, 0.0) if from_name else 0.0
+            pct = refuse_pct(food, label, from_name)
             sections.append((food, grams * (1 - pct / 100), grams, pct))
         render_all(conn, sections)
-        print_footer(db_meta(conn), [])
+        print_footer(db_meta(conn), [], [], has_cofid(resolved))
         return
 
     rows = []
     conversions = []
     for food, grams, label, from_name in resolved:
-        pct = refuse.get(label, 0.0) if from_name else 0.0
+        pct = refuse_pct(food, label, from_name)
         edible = grams * (1 - pct / 100)
         vals = nutrients_for(conn, food.fdc_id)
         rows.append((label, edible, scaled_row(vals, edible, mono_id, poly_id)))
@@ -495,7 +540,15 @@ def main() -> None:
             ref = db_refuse(conn, food.fdc_id)
             conversions.append((label, grams, pct, ref[1] if ref else None, edible))
     render_table(rows)
-    print_footer(db_meta(conn), conversions)
+    print_footer(db_meta(conn), conversions, resolutions(resolved), has_cofid(resolved))
+
+
+def resolutions(resolved: list[tuple[Food, float, str, bool]]) -> list[tuple[str, Food]]:
+    return [(label, food) for food, _grams, label, _from_name in resolved if label != food.description]
+
+
+def has_cofid(resolved: list[tuple[Food, float, str, bool]]) -> bool:
+    return any(food.data_type == "cofid" for food, _grams, _label, _from_name in resolved)
 
 
 if __name__ == "__main__":
