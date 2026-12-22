@@ -22,6 +22,7 @@ Python 3.11+, no packaging layer.
 - `uv run nutr.py "chicken breast 300" "rice, white 200" "olive oil 15" [--all]`
 - `uv run nutr.py --file chili.txt` — one `name grams` line each, optional `g`
   suffix, `#` comments and blank lines ignored.
+- `recipes/` holds recipe files; `recipes/flagship-meal.txt` is the smoke test.
 
 ## Data
 

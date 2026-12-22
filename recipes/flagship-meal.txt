@@ -1,0 +1,6 @@
+# flagship meal — the planning-session smoke test
+# ~1,170 kcal: chicken breast, white rice, olive oil
+
+chicken breast 300
+rice, white 200
+olive oil 15
